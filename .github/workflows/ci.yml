@@ -1,0 +1,24 @@
+name: CI & Formal Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rattle Build, Tests & AnTT Formal Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Rattle CI, Bazel 9.3.1 Graph & AnTT Formal Verification
+        uses: PraxisGrove/rattle-ci/verify@main
+        with:
+          mode: crate
+          run_bazel_graph: "true"

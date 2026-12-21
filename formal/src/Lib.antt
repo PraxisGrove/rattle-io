@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal zero-copy buffer bounds, segment framing & slice conservation proofs for `rattle-io`.
+from std.Nat use add-sub_cancel_left, add-sub_of_le, le_trans, sub-le, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+-- 1. Cursor / ring-buffer readable + consumed conservation (`read_pos <= write_pos`).
+pub rattle_io_cursor_conservation :
+    {read_pos write_pos : ℕ}
+    → read_pos ≤ write_pos
+    → read_pos + (write_pos - read_pos) ≡ write_pos
+rattle_io_cursor_conservation h = add-sub_of_le h
+
+-- 2. Readable span never exceeds total buffer capacity (`read_pos <= write_pos <= cap`).
+pub rattle_io_readable_within_capacity :
+    {read_pos write_pos cap : ℕ}
+    → write_pos ≤ cap
+    → (write_pos - read_pos) ≤ cap
+rattle_io_readable_within_capacity {read_pos} {write_pos} h_w =
+    le_trans (sub-le write_pos read_pos) h_w
+
+-- 3. Framed `[header || payload]` exact payload length recovery.
+pub rattle_io_frame_payload_len :
+    (hdr_len payload_len : ℕ) → (hdr_len + payload_len) - hdr_len ≡ payload_len
+rattle_io_frame_payload_len hdr_len payload_len = add-sub_cancel_left hdr_len payload_len
