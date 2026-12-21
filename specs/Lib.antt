@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use Bool, List, leb, length, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≡◌
+
+-- Formal specification invariants for rattle-io primitives.
+
+-- RingBuf invariant: read_pos <= write_pos <= storage.len()
+abbrev pub valid_ring_bounds : ℕ → ℕ → ℕ → Bool
+valid_ring_bounds read_pos write_pos cap =
+    leb read_pos write_pos && leb write_pos cap
+
+-- Linux x86-64 packed epoll_event invariant: every event buffer has length == count * 12
+abbrev pub valid_epoll_buffer : ℕ → List ℕ → Bool
+valid_epoll_buffer max_events buf =
+    ltb 0 max_events && (length buf ==_nat (max_events * 12))
+  where
+    (==_nat) : ℕ → ℕ → Bool
+    (==_nat) a b = leb a b && leb b a

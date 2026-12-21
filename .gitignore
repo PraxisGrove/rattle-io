@@ -1,0 +1,9 @@
+/bazel-*
+/build/
+*.rti
+*.rtb
+*.rtc
+*.rtg
+*.rto
+*.rts
+.DS_Store

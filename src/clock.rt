@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Monotonic and Unix wall-clock queries via `std::os::linux::clock_gettime` (16-byte `timespec`).
+
+use std::os::linux;
+
+const CLOCK_REALTIME: u32 = 0;
+const CLOCK_MONOTONIC: u32 = 1;
+
+pub fn decode_timespec_ns(buf: &[u8; 16]) -> u64 {
+    let sec = i64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    let nsec = i64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    if sec <= 0 {
+        return if nsec > 0 { nsec as u64 } else { 0 };
+    }
+    (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(if nsec > 0 { nsec as u64 } else { 0 })
+}
+
+pub fn now_monotonic_ns() -> u64 {
+    let mut ts = [0u8; 16];
+    let rc = linux::clock_gettime(CLOCK_MONOTONIC, &mut ts);
+    if rc < 0 {
+        return 0;
+    }
+    decode_timespec_ns(&ts)
+}
+
+pub fn now_monotonic_ms() -> u64 {
+    now_monotonic_ns() / 1_000_000
+}
+
+pub fn now_unix_ms() -> u64 {
+    let mut ts = [0u8; 16];
+    let rc = linux::clock_gettime(CLOCK_REALTIME, &mut ts);
+    if rc < 0 {
+        return 0;
+    }
+    decode_timespec_ns(&ts) / 1_000_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_timespec_ns;
+
+    #[test]
+    fn timespec_16b_decoding() {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&1_700_000_000i64.to_le_bytes());
+        raw[8..16].copy_from_slice(&250_000_000i64.to_le_bytes());
+        assert_eq!(decode_timespec_ns(&raw), 1_700_000_000_250_000_000);
+    }
+}

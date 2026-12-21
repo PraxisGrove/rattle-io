@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pre-allocated O(1) generational slot table for non-blocking connection state.
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Token(pub u64);
+
+impl Token {
+    pub fn new(index: u32, generation: u32) -> Token {
+        Token(((generation as u64) << 32) | (index as u64))
+    }
+
+    pub fn index(self) -> usize {
+        (self.0 & 0xFFFF_FFFF) as usize
+    }
+
+    pub fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    pub fn to_u64(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_u64(raw: u64) -> Token {
+        Token(raw)
+    }
+}
+
+enum Entry<T> {
+    Occupied { generation: u32, value: T },
+    Vacant { generation: u32, next_free: Option<u32> },
+}
+
+pub struct Slab<T> {
+    entries: Vec<Entry<T>>,
+    free_head: Option<u32>,
+    len: usize,
+}
+
+impl<T> Slab<T> {
+    pub fn with_capacity(cap: usize) -> Slab<T> {
+        Slab {
+            entries: Vec::with_capacity(cap),
+            free_head: None,
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn insert(&mut self, value: T) -> Token {
+        self.len += 1;
+        if let Some(idx) = self.free_head {
+            let slot = idx as usize;
+            let (gen_next, next_free) = match &self.entries[slot] {
+                Entry::Vacant { generation, next_free } => (*generation, *next_free),
+                Entry::Occupied { .. } => unreachable!(),
+            };
+            self.free_head = next_free;
+            self.entries[slot] = Entry::Occupied {
+                generation: gen_next,
+                value,
+            };
+            Token::new(idx, gen_next)
+        } else {
+            let idx = self.entries.len() as u32;
+            let generation = 1u32;
+            self.entries.push(Entry::Occupied { generation, value });
+            Token::new(idx, generation)
+        }
+    }
+
+    pub fn get(&self, token: Token) -> Option<&T> {
+        match self.entries.get(token.index())? {
+            Entry::Occupied { generation, value } if *generation == token.generation() => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, token: Token) -> Option<&mut T> {
+        let wanted = token.generation();
+        match self.entries.get_mut(token.index())? {
+            Entry::Occupied { generation, value } if *generation == wanted => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn remove(&mut self, token: Token) -> Option<T> {
+        let idx = token.index();
+        if idx >= self.entries.len() {
+            return None;
+        }
+        let matches = match &self.entries[idx] {
+            Entry::Occupied { generation, .. } => *generation == token.generation(),
+            Entry::Vacant { .. } => false,
+        };
+        if !matches {
+            return None;
+        }
+        let next_gen = token.generation().wrapping_add(1).max(1);
+        let old = std::mem::replace(
+            &mut self.entries[idx],
+            Entry::Vacant {
+                generation: next_gen,
+                next_free: self.free_head,
+            },
+        );
+        self.free_head = Some(idx as u32);
+        self.len -= 1;
+        match old {
+            Entry::Occupied { value, .. } => Some(value),
+            Entry::Vacant { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Slab;
+
+    #[test]
+    fn slab_rejects_stale_generational_token() {
+        let mut slab = Slab::with_capacity(4);
+        let t1 = slab.insert(100u64);
+        assert_eq!(slab.get(t1), Some(&100));
+        assert_eq!(slab.remove(t1), Some(100));
+        assert_eq!(slab.get(t1), None);
+
+        let t2 = slab.insert(200u64);
+        assert_eq!(t1.index(), t2.index());
+        assert_ne!(t1.generation(), t2.generation());
+        assert_eq!(slab.get(t1), None);
+        assert_eq!(slab.get(t2), Some(&200));
+    }
+}

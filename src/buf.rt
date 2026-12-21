@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Fixed-capacity byte buffer with contiguous readable slices for Sans-I/O protocols.
+
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RingBuf {
+    storage: Vec<u8>,
+    read_pos: usize,
+    write_pos: usize,
+}
+
+impl RingBuf {
+    pub fn with_capacity(cap: usize) -> RingBuf {
+        let actual = if cap == 0 { 64 } else { cap };
+        let mut storage = Vec::with_capacity(actual);
+        storage.resize(actual, 0);
+        RingBuf {
+            storage,
+            read_pos: 0,
+            write_pos: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.storage.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.write_pos - self.read_pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read_pos == self.write_pos
+    }
+
+    pub fn available_write(&self) -> usize {
+        self.storage.len() - self.len()
+    }
+
+    /// Contiguous readable bytes currently buffered.
+    pub fn readable(&self) -> &[u8] {
+        &self.storage[self.read_pos..self.write_pos]
+    }
+
+    /// Contiguous writable tail slice; automatically compacts unread bytes to index 0 if needed.
+    pub fn writable(&mut self) -> &mut [u8] {
+        if self.read_pos == self.write_pos {
+            self.read_pos = 0;
+            self.write_pos = 0;
+        } else if self.write_pos == self.storage.len() && self.read_pos > 0 {
+            self.compact();
+        }
+        let start = self.write_pos;
+        let end = self.storage.len();
+        &mut self.storage[start..end]
+    }
+
+    /// Shifts unread bytes back to offset 0 so full free capacity becomes contiguous.
+    pub fn compact(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        let unread = self.write_pos - self.read_pos;
+        if unread > 0 {
+            self.storage.copy_within(self.read_pos..self.write_pos, 0);
+        }
+        self.read_pos = 0;
+        self.write_pos = unread;
+    }
+
+    /// Appends up to `available_write()` bytes from `src`, returning the byte count written.
+    pub fn write_slice(&mut self, src: &[u8]) -> usize {
+        if src.is_empty() {
+            return 0;
+        }
+        if self.storage.len() - self.write_pos < src.len() && self.read_pos > 0 {
+            self.compact();
+        }
+        let space = self.storage.len() - self.write_pos;
+        let n = if src.len() < space { src.len() } else { space };
+        let dst_end = self.write_pos + n;
+        self.storage[self.write_pos..dst_end].copy_from_slice(&src[..n]);
+        self.write_pos = dst_end;
+        n
+    }
+
+    /// Appends all bytes of `src`, growing capacity only if `available_write() < src.len()`.
+    pub fn extend_all(&mut self, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        if self.available_write() < src.len() {
+            self.compact();
+            let needed = self.write_pos + src.len();
+            if needed > self.storage.len() {
+                let mut next_cap = self.storage.len() * 2;
+                if next_cap < needed {
+                    next_cap = needed;
+                }
+                self.storage.resize(next_cap, 0);
+            }
+        } else if self.storage.len() - self.write_pos < src.len() {
+            self.compact();
+        }
+        let dst_end = self.write_pos + src.len();
+        self.storage[self.write_pos..dst_end].copy_from_slice(src);
+        self.write_pos = dst_end;
+    }
+
+    /// Marks `n` bytes at the front of `readable()` as consumed.
+    pub fn consume(&mut self, n: usize) {
+        let avail = self.len();
+        let step = if n < avail { n } else { avail };
+        self.read_pos += step;
+        if self.read_pos == self.write_pos {
+            self.read_pos = 0;
+            self.write_pos = 0;
+        }
+    }
+
+    /// Marks `n` bytes written directly into `writable()` as initialized.
+    pub fn advance_write(&mut self, n: usize) {
+        let tail = self.storage.len() - self.write_pos;
+        let step = if n < tail { n } else { tail };
+        self.write_pos += step;
+    }
+
+    pub fn clear(&mut self) {
+        self.read_pos = 0;
+        self.write_pos = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RingBuf;
+
+    #[test]
+    fn ring_buf_compacts_and_preserves_order() {
+        let mut buf = RingBuf::with_capacity(16);
+        assert_eq!(buf.write_slice(b"0123456789"), 10);
+        assert_eq!(buf.readable(), b"0123456789");
+        buf.consume(6);
+        assert_eq!(buf.readable(), b"6789");
+        assert_eq!(buf.write_slice(b"abcdefghij"), 10);
+        assert_eq!(buf.readable(), b"6789abcdefghij");
+        buf.consume(14);
+        assert!(buf.is_empty());
+        assert_eq!(buf.available_write(), 16);
+    }
+}

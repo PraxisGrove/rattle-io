@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Safe wrapper around `std::os::linux::epoll_*` using x86-64's packed 12-byte `epoll_event`.
+
+use std::io;
+use std::os::linux;
+use std::vec::Vec;
+
+const EPOLL_CLOEXEC: u32 = 0x0008_0000;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_DEL: u32 = 2;
+const EPOLL_CTL_MOD: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interest(pub u32);
+
+impl Interest {
+    pub const READABLE: Interest = Interest(0x0001);
+    pub const WRITABLE: Interest = Interest(0x0004);
+    pub const ERROR: Interest = Interest(0x0008);
+    pub const HANGUP: Interest = Interest(0x0010);
+    pub const READ_HANGUP: Interest = Interest(0x2000);
+    pub const EDGE_TRIGGERED: Interest = Interest(0x8000_0000);
+
+    pub const fn with(self, other: Interest) -> Interest {
+        Interest(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Interest) -> bool {
+        (self.0 & flag.0) != 0
+    }
+}
+
+/// Decoded x86-64 Linux `struct epoll_event` (`__attribute__((packed))`: u32 events + u64 data = 12 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpollEvent {
+    pub events: Interest,
+    pub user_data: u64,
+}
+
+impl EpollEvent {
+    pub fn encode_packed(events: Interest, user_data: u64) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        let ev = events.0.to_le_bytes();
+        let ud = user_data.to_le_bytes();
+        out[0..4].copy_from_slice(&ev);
+        out[4..12].copy_from_slice(&ud);
+        out
+    }
+
+    pub fn decode_packed(raw: &[u8; 12]) -> EpollEvent {
+        let events = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let user_data = u64::from_le_bytes([
+            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+        ]);
+        EpollEvent {
+            events: Interest(events),
+            user_data,
+        }
+    }
+
+    pub fn is_readable(&self) -> bool {
+        self.events.contains(Interest::READABLE)
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.events.contains(Interest::WRITABLE)
+    }
+
+    pub fn is_error_or_hangup(&self) -> bool {
+        self.events.contains(Interest::ERROR)
+            || self.events.contains(Interest::HANGUP)
+            || self.events.contains(Interest::READ_HANGUP)
+    }
+}
+
+pub struct Epoll {
+    epfd: u32,
+    raw_buf: Vec<u8>,
+    max_events: u32,
+}
+
+impl Epoll {
+    pub fn with_max_events(max_events: u32) -> io::Result<Epoll> {
+        let cap = if max_events == 0 { 64 } else { max_events };
+        let rc = linux::epoll_create1(EPOLL_CLOEXEC);
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error((-rc) as i32));
+        }
+        let mut raw_buf = Vec::with_capacity((cap as usize) * 12);
+        raw_buf.resize((cap as usize) * 12, 0);
+        Ok(Epoll {
+            epfd: rc as u32,
+            raw_buf,
+            max_events: cap,
+        })
+    }
+
+    pub fn raw_fd(&self) -> u32 {
+        self.epfd
+    }
+
+    pub fn register(&self, fd: u32, interest: Interest, user_data: u64) -> io::Result<()> {
+        let packed = EpollEvent::encode_packed(interest, user_data);
+        let rc = linux::epoll_ctl_add(self.epfd, EPOLL_CTL_ADD, fd, Some(&packed));
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error((-rc) as i32));
+        }
+        Ok(())
+    }
+
+    pub fn reregister(&self, fd: u32, interest: Interest, user_data: u64) -> io::Result<()> {
+        let packed = EpollEvent::encode_packed(interest, user_data);
+        let rc = linux::epoll_ctl_mod(self.epfd, EPOLL_CTL_MOD, fd, Some(&packed));
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error((-rc) as i32));
+        }
+        Ok(())
+    }
+
+    pub fn deregister(&self, fd: u32) -> io::Result<()> {
+        let rc = linux::epoll_ctl_del(self.epfd, EPOLL_CTL_DEL, fd);
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error((-rc) as i32));
+        }
+        Ok(())
+    }
+
+    /// Waits up to `timeout_ms` (`u32::MAX` blocks indefinitely) and appends ready events to `out`.
+    pub fn poll(&mut self, timeout_ms: u32, out: &mut Vec<EpollEvent>) -> io::Result<usize> {
+        out.clear();
+        let rc = linux::epoll_wait(
+            self.epfd,
+            self.raw_buf.as_mut_slice(),
+            self.max_events,
+            timeout_ms,
+        );
+        if rc < 0 {
+            let err_no = (-rc) as i32;
+            if err_no == 4 {
+                // EINTR: interrupted by signal, 0 events ready.
+                return Ok(0);
+            }
+            return Err(io::Error::from_raw_os_error(err_no));
+        }
+        let count = rc as usize;
+        let mut i = 0;
+        while i < count {
+            let base = i * 12;
+            let mut item = [0u8; 12];
+            item.copy_from_slice(&self.raw_buf[base..base + 12]);
+            out.push(EpollEvent::decode_packed(&item));
+            i += 1;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EpollEvent, Interest};
+
+    #[test]
+    fn packed_epoll_event_roundtrip_12_bytes() {
+        let interest = Interest::READABLE
+            .with(Interest::WRITABLE)
+            .with(Interest::EDGE_TRIGGERED);
+        let token = 0x0102_0304_0506_0708u64;
+        let bytes = EpollEvent::encode_packed(interest, token);
+        assert_eq!(bytes.len(), 12);
+        let decoded = EpollEvent::decode_packed(&bytes);
+        assert_eq!(decoded.events, interest);
+        assert_eq!(decoded.user_data, token);
+        assert!(decoded.is_readable());
+        assert!(decoded.is_writable());
+    }
+}

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sans-I/O RFC 1035 DNS A-record query encoder and bounded response decoder.
+
+use std::net::Ipv4Addr;
+use std::vec::Vec;
+
+const TYPE_A: u16 = 1;
+const CLASS_IN: u16 = 1;
+const MAX_POINTER_HOPS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsError {
+    EmptyHostname,
+    LabelTooLong,
+    HostnameTooLong,
+    TruncatedPacket,
+    TransactionIdMismatch,
+    NotAResponse,
+    ServerError(u8),
+    CompressionLoop,
+}
+
+/// Encodes a standard recursive DNS `IN A` query packet for `hostname` into `out`.
+pub fn encode_a_query(tx_id: u16, hostname: &str, out: &mut Vec<u8>) -> Result<(), DnsError> {
+    let trimmed = hostname.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err(DnsError::EmptyHostname);
+    }
+    if trimmed.len() > 253 {
+        return Err(DnsError::HostnameTooLong);
+    }
+
+    out.clear();
+    // 12-byte DNS header
+    out.extend_from_slice(&tx_id.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD = 1 (recursion desired)
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(DnsError::LabelTooLong);
+        }
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.push(0); // Root terminator
+
+    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Ok(())
+}
+
+/// Skips one DNS name starting at `offset` with bounded compression-pointer traversal.
+fn skip_name(packet: &[u8], mut offset: usize) -> Result<usize, DnsError> {
+    let mut hops = 0;
+    loop {
+        if offset >= packet.len() {
+            return Err(DnsError::TruncatedPacket);
+        }
+        let len = packet[offset];
+        if len == 0 {
+            return Ok(offset + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if offset + 1 >= packet.len() {
+                return Err(DnsError::TruncatedPacket);
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (packet[offset + 1] as usize);
+            if ptr >= packet.len() {
+                return Err(DnsError::TruncatedPacket);
+            }
+            // Validate target pointer chain terminates within MAX_POINTER_HOPS.
+            let mut cur = ptr;
+            while hops < MAX_POINTER_HOPS {
+                hops += 1;
+                if cur >= packet.len() {
+                    return Err(DnsError::TruncatedPacket);
+                }
+                let b = packet[cur];
+                if b == 0 {
+                    return Ok(offset + 2);
+                }
+                if (b & 0xC0) == 0xC0 {
+                    if cur + 1 >= packet.len() {
+                        return Err(DnsError::TruncatedPacket);
+                    }
+                    cur = (((b & 0x3F) as usize) << 8) | (packet[cur + 1] as usize);
+                } else {
+                    let step = (b as usize) + 1;
+                    if cur + step > packet.len() {
+                        return Err(DnsError::TruncatedPacket);
+                    }
+                    cur += step;
+                }
+            }
+            return Err(DnsError::CompressionLoop);
+        }
+        if (len & 0xC0) != 0 {
+            return Err(DnsError::TruncatedPacket);
+        }
+        let next = offset + 1 + (len as usize);
+        if next > packet.len() {
+            return Err(DnsError::TruncatedPacket);
+        }
+        offset = next;
+    }
+}
+
+/// Decodes all IPv4 `A` records matching `expected_tx_id` from a DNS UDP response packet.
+pub fn decode_a_response(
+    expected_tx_id: u16,
+    packet: &[u8],
+    addrs: &mut Vec<Ipv4Addr>,
+) -> Result<usize, DnsError> {
+    if packet.len() < 12 {
+        return Err(DnsError::TruncatedPacket);
+    }
+    let tx_id = u16::from_be_bytes([packet[0], packet[1]]);
+    if tx_id != expected_tx_id {
+        return Err(DnsError::TransactionIdMismatch);
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if (flags & 0x8000) == 0 {
+        return Err(DnsError::NotAResponse);
+    }
+    let rcode = (flags & 0x000F) as u8;
+    if rcode != 0 {
+        return Err(DnsError::ServerError(rcode));
+    }
+
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+
+    let mut pos = 12;
+    let mut q = 0;
+    while q < qdcount {
+        pos = skip_name(packet, pos)?;
+        if pos + 4 > packet.len() {
+            return Err(DnsError::TruncatedPacket);
+        }
+        pos += 4;
+        q += 1;
+    }
+
+    addrs.clear();
+    let mut a = 0;
+    while a < ancount {
+        pos = skip_name(packet, pos)?;
+        if pos + 10 > packet.len() {
+            return Err(DnsError::TruncatedPacket);
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let rclass = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > packet.len() {
+            return Err(DnsError::TruncatedPacket);
+        }
+        if rtype == TYPE_A && rclass == CLASS_IN && rdlen == 4 {
+            addrs.push(Ipv4Addr::new(
+                packet[pos],
+                packet[pos + 1],
+                packet[pos + 2],
+                packet[pos + 3],
+            ));
+        }
+        pos += rdlen;
+        a += 1;
+    }
+    Ok(addrs.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DnsError, decode_a_response, encode_a_query};
+    use std::net::Ipv4Addr;
+    use std::vec::Vec;
+
+    #[test]
+    fn dns_query_and_compressed_response_roundtrip() {
+        let mut pkt = Vec::new();
+        encode_a_query(0x42A1, "api.anthropic.com", &mut pkt).unwrap();
+        assert_eq!(&pkt[0..2], &[0x42, 0xA1]);
+
+        // Build synthetic response echoing question + 1 compressed pointer A-record (160.79.104.25)
+        let mut resp = pkt.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80; // QR=1, RD=1, RA=1, RCODE=0
+        resp[6] = 0x00;
+        resp[7] = 0x01; // ANCOUNT=1
+        resp.extend_from_slice(&[0xC0, 0x0C]); // Name pointer to offset 12
+        resp.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+        resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        resp.extend_from_slice(&60u32.to_be_bytes()); // TTL 60s
+        resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH 4
+        resp.extend_from_slice(&[160, 79, 104, 25]);
+
+        let mut ips = Vec::new();
+        let n = decode_a_response(0x42A1, &resp, &mut ips).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(ips[0], Ipv4Addr::new(160, 79, 104, 25));
+
+        // Self-referencing pointer cycle must be rejected cleanly without infinite loop
+        let mut cyclic = pkt;
+        cyclic[2] = 0x81;
+        cyclic[3] = 0x80;
+        cyclic[6] = 0x00;
+        cyclic[7] = 0x01;
+        let ptr_off = cyclic.len() as u8;
+        cyclic.extend_from_slice(&[0xC0, ptr_off]);
+        assert_eq!(
+            decode_a_response(0x42A1, &cyclic, &mut ips),
+            Err(DnsError::CompressionLoop)
+        );
+    }
+}

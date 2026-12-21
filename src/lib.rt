@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-io`: Extended non-blocking I/O primitives for Rattle on x86-64 Linux.
+//!
+//! Provides Sans-I/O byte ring buffers, an O(1) connection slab allocator,
+//! safe wrappers over `std::os::linux` (`epoll_*`, `clock_gettime`, `getrandom`),
+//! and a bounded RFC 1035 DNS wire packet codec.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod buf;
+pub mod clock;
+pub mod dns;
+pub mod epoll;
+pub mod rand;
+pub mod slab;
+
+pub use buf::RingBuf;
+pub use clock::{now_monotonic_ms, now_monotonic_ns, now_unix_ms};
+pub use epoll::{Epoll, EpollEvent, Interest};
+pub use rand::fill_random;
+pub use slab::{Slab, Token};

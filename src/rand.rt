@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! OS CSPRNG wrapper over `std::os::linux::getrandom`.
+
+use std::io;
+use std::os::linux;
+
+/// Fills `dst` completely with cryptographically secure random bytes from Linux `getrandom(2)`.
+pub fn fill_random(dst: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < dst.len() {
+        let rc = linux::getrandom(&mut dst[filled..], 0);
+        if rc < 0 {
+            let err_no = (-rc) as i32;
+            if err_no == 4 {
+                // Retry on EINTR
+                continue;
+            }
+            return Err(io::Error::from_raw_os_error(err_no));
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0 bytes",
+            ));
+        }
+        filled += rc as usize;
+    }
+    Ok(())
+}
